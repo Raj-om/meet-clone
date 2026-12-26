@@ -24,7 +24,8 @@ export function useAITutorServer(socket: any, isHost: boolean) {
     const isHostRef = useRef(isHost)
     
     // We will use DeepSeek-R1-8B as it is the absolute best for complex math (GATE IIT)
-    const OLLAMA_URL = "http://localhost:11434/api/generate"
+    const OLLAMA_BASE = (process.env.NEXT_PUBLIC_OLLAMA_URL || "http://localhost:11434").replace(/\/+$/, "")
+    const OLLAMA_URL = `${OLLAMA_BASE}/api/generate`
     const MODEL_NAME = "deepseek-r1:8b"
 
     useEffect(() => {
@@ -37,8 +38,10 @@ export function useAITutorServer(socket: any, isHost: boolean) {
         
         const checkOllama = async () => {
             try {
-                const res = await fetch("http://localhost:11434/api/tags")
-                if (res.ok) setIsServerActive(true)
+                const res = await fetch(`${OLLAMA_BASE}/api/tags`, {
+                    signal: AbortSignal.timeout(4000),
+                })
+                setIsServerActive(res.ok)
             } catch (err) {
                 setIsServerActive(false)
             }
@@ -46,7 +49,7 @@ export function useAITutorServer(socket: any, isHost: boolean) {
         checkOllama()
         const interval = setInterval(checkOllama, 10000)
         return () => clearInterval(interval)
-    }, [isHost])
+    }, [isHost, OLLAMA_BASE])
 
     useEffect(() => {
         if (!socket || !isHost) return
@@ -79,16 +82,19 @@ export function useAITutorServer(socket: any, isHost: boolean) {
                 const reader = response.body.getReader()
                 const decoder = new TextDecoder("utf-8")
                 let fullResponse = ""
+                let buffer = ""
 
                 while (true) {
                     const { done, value } = await reader.read()
                     if (done) break
 
-                    const chunk = decoder.decode(value, { stream: true })
-                    // Ollama streams JSON lines
-                    const lines = chunk.split("\n").filter(l => l.trim() !== "")
+                    buffer += decoder.decode(value, { stream: true })
+                    // Ollama streams JSON lines; keep trailing partial line in buffer
+                    const lines = buffer.split("\n")
+                    buffer = lines.pop() ?? ""
                     
                     for (const line of lines) {
+                        if (!line.trim()) continue
                         try {
                             const parsed = JSON.parse(line)
                             if (parsed.response) {
@@ -104,6 +110,23 @@ export function useAITutorServer(socket: any, isHost: boolean) {
                         } catch (e) {
                             // ignore parse error for incomplete chunks
                         }
+                    }
+                }
+
+                if (buffer.trim()) {
+                    try {
+                        const parsed = JSON.parse(buffer)
+                        if (parsed.response) {
+                            fullResponse += parsed.response
+                            socket.emit("ai-stream", {
+                                studentId,
+                                msgId,
+                                chunk: parsed.response,
+                                done: false
+                            })
+                        }
+                    } catch (e) {
+                        // ignore trailing parse error
                     }
                 }
 

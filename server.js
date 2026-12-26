@@ -51,6 +51,7 @@ const RATE_LIMITS = {
     'create-poll':       { windowMs: 5000,  maxCalls: 3  },
     'create-breakout':   { windowMs: 10000, maxCalls: 2  },
     'candidate-score-update': { windowMs: 1000, maxCalls: 5 },
+    'ai-request':        { windowMs: 5000,  maxCalls: 3  },
 };
 
 /**
@@ -243,7 +244,7 @@ app.prepare().then(() => {
 
             // WebRTC media signaling and whiteboard protocol events bypass text sanitization
             // (SDP offers/answers can be 15,000+ characters and must not have HTML-regex alteration)
-            const webrtcBypassEvents = ["offer", "answer", "ice-candidate", "whiteboard-draw", "status-update", "leave-room"];
+            const webrtcBypassEvents = ["offer", "answer", "ice-candidate", "whiteboard-draw", "status-update", "leave-room", "ai-stream"];
             if (webrtcBypassEvents.includes(event)) {
                 return next();
             }
@@ -778,6 +779,38 @@ app.prepare().then(() => {
             const hostParticipant = roomParticipants[roomId]?.get(hostUserId);
             if (!hostParticipant) return;
             io.to(hostParticipant.socketId).emit("exam-submitted", { userId: currentUser });
+        });
+
+        // ── AI Tutor P2P relay (student → host, host → student) ──────────────
+        socket.on("ai-request", (data) => {
+            const roomId = currentRoom;
+            if (!roomId || !data || typeof data.prompt !== "string") return;
+            if (isRateLimited(socket.id, "ai-request")) return;
+            const hostUserId = roomHosts[roomId];
+            if (!hostUserId) return;
+            const hostParticipant = roomParticipants[roomId]?.get(hostUserId);
+            if (!hostParticipant) return;
+            io.to(hostParticipant.socketId).emit("ai-request", {
+                msgId: data.msgId,
+                studentId: currentUser,
+                studentName: roomParticipants[roomId]?.get(currentUser)?.displayName || data.studentName || "Student",
+                prompt: data.prompt,
+            });
+        });
+
+        socket.on("ai-stream", (data) => {
+            const roomId = currentRoom;
+            if (!roomId || !data || typeof data.studentId !== "string" || typeof data.msgId !== "string") return;
+            if (!isVerifiedHost(roomId, currentUser)) return;
+            const studentParticipant = roomParticipants[roomId]?.get(data.studentId);
+            if (!studentParticipant) return;
+            const msgId = data.msgId.slice(0, 64);
+            const chunk = typeof data.chunk === "string" ? data.chunk.slice(0, 10000) : "";
+            io.to(studentParticipant.socketId).emit("ai-stream", {
+                msgId,
+                chunk,
+                done: Boolean(data.done),
+            });
         });
     });
 
