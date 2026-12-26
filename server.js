@@ -19,6 +19,9 @@ const fraudGraphs = {};
 // ── Participants ────────────────────────────────────────────────────────────
 // roomParticipants[roomId] = Map<userId, { socketId, displayName, isMuted, isVideoOff, handRaised, isHost }>
 const roomParticipants = {};
+// pendingDisconnects[roomId] = { [userId]: Timeout }
+const pendingDisconnects = {};
+const DISCONNECT_GRACE_MS = 4500;
 
 // ── Exam session state ──────────────────────────────────────────────────────
 // examSessions[roomId] = { active, endTimestamp, mode, hostUserId }
@@ -122,6 +125,67 @@ function upsertGraphEdge(roomId, participants) {
     }
 }
 
+function clearPendingDisconnect(roomId, userId) {
+    const timer = pendingDisconnects[roomId]?.[userId];
+    if (timer) {
+        clearTimeout(timer);
+        delete pendingDisconnects[roomId][userId];
+        if (Object.keys(pendingDisconnects[roomId]).length === 0) {
+            delete pendingDisconnects[roomId];
+        }
+    }
+}
+
+function removeParticipantFromRoom(io, roomId, userId, expectedSocketId) {
+    clearPendingDisconnect(roomId, userId);
+
+    const roomMap = roomParticipants[roomId];
+    if (!roomMap) return;
+
+    const participant = roomMap.get(userId);
+    // Ignore disconnects from an outdated socket.
+    if (!participant || participant.socketId !== expectedSocketId) {
+        return;
+    }
+
+    io.to(roomId).emit("user-disconnected", userId);
+
+    roomMap.delete(userId);
+
+    // If the host leaves, promote the next participant
+    if (roomHosts[roomId] === userId) {
+        const remaining = [...roomMap.entries()];
+        if (remaining.length > 0) {
+            const [newHostId, newHostInfo] = remaining[0];
+            roomHosts[roomId] = newHostId;
+            newHostInfo.isHost = true;
+            roomMap.set(newHostId, newHostInfo);
+            // Notify the new host
+            io.to(newHostInfo.socketId).emit("host-confirmed", { isHost: true, hostUserId: newHostId });
+            console.log(`[HOST TRANSFER] Room: ${roomId} → ${newHostId}`);
+        } else {
+            delete roomHosts[roomId];
+            delete roomModes[roomId];
+        }
+    }
+
+    broadcastParticipants(io, roomId);
+
+    ensureUser(disconnectCounts, roomId, userId);
+    disconnectCounts[roomId][userId]++;
+
+    const joins = joinTimestamps[roomId]?.[userId] || [];
+    const recentJoins = joins.filter(t => Date.now() - t < 5 * 60 * 1000);
+    const disconnects = disconnectCounts[roomId]?.[userId] || 0;
+
+    if (recentJoins.length >= 2 || disconnects >= 3) {
+        const behavioralScore = Math.min(100, (recentJoins.length * 20) + (disconnects * 15));
+        io.to(roomId).emit("behavioral-flag", {
+            userId, disconnects, recentJoins: recentJoins.length, behavioralScore,
+        });
+    }
+}
+
 // ── Breakout rooms ──────────────────────────────────────────────────────────
 // breakoutRooms[mainRoomId] = [{ id, name, participants: Set<userId> }]
 const breakoutRooms = {};
@@ -135,14 +199,20 @@ app.prepare().then(() => {
         }
         handler(req, res);
     });
-    const io = new Server(httpServer);
+    const io = new Server(httpServer, {
+        pingInterval: 10000,
+        pingTimeout: 20000,
+    });
     // 🛡️ LAYER 3: BEHAVIORAL AI FIREWALL 🛡️
     const ipBlacklist = new Set();
     const joinAttempts = {}; // Tracks rapid join attempts per IP
 
     io.on("connection", (socket) => {
-        // Simple IP extraction
-        const clientIp = socket.handshake.address;
+        // Extract real client IP behind Render/reverse-proxy headers when present
+        const forwardedFor = socket.handshake.headers["x-forwarded-for"];
+        const clientIp =
+            (typeof forwardedFor === "string" ? forwardedFor.split(",")[0].trim() : null) ||
+            socket.handshake.address;
 
         if (ipBlacklist.has(clientIp)) {
             console.warn(`[BEHAVIORAL FIREWALL] 🛑 Rejected connection from blacklisted IP: ${clientIp}`);
@@ -173,7 +243,7 @@ app.prepare().then(() => {
 
             // WebRTC media signaling and whiteboard protocol events bypass text sanitization
             // (SDP offers/answers can be 15,000+ characters and must not have HTML-regex alteration)
-            const webrtcBypassEvents = ["offer", "answer", "ice-candidate", "whiteboard-draw", "status-update"];
+            const webrtcBypassEvents = ["offer", "answer", "ice-candidate", "whiteboard-draw", "status-update", "leave-room"];
             if (webrtcBypassEvents.includes(event)) {
                 return next();
             }
@@ -213,20 +283,37 @@ app.prepare().then(() => {
 
         let currentRoom = null;
         let currentUser = null;
+        let hasExplicitlyLeft = false;
 
         // ── Join room ────────────────────────────────────────────────────────
         socket.on("join-room", (roomId, userId, displayName = "Guest") => {
-            // Layer 3: Brute-Force Detection
-            if (!joinAttempts[clientIp]) joinAttempts[clientIp] = [];
-            const now = Date.now();
-            joinAttempts[clientIp] = joinAttempts[clientIp].filter(t => now - t < 10000); // 10 second window
-            joinAttempts[clientIp].push(now);
-            
-            if (joinAttempts[clientIp].length > 5) { // More than 5 joins in 10 seconds
-                console.error(`[BEHAVIORAL FIREWALL] 🛑 Brute-force attack detected from ${clientIp}. Blacklisting IP.`);
-                ipBlacklist.add(clientIp);
-                socket.disconnect(true);
-                return;
+            if (!roomId || !userId) return;
+
+            const existingParticipant = roomParticipants[roomId]?.get(userId);
+            const isSameSocketDuplicate = existingParticipant?.socketId === socket.id;
+            const isReconnecting = Boolean(existingParticipant);
+
+            // Layer 3: Brute-Force Detection (do not penalize active same-user reconnections)
+            if (!isReconnecting) {
+                if (!joinAttempts[clientIp]) joinAttempts[clientIp] = [];
+                const now = Date.now();
+                joinAttempts[clientIp] = joinAttempts[clientIp].filter(t => now - t < 10000); // 10 second window
+                joinAttempts[clientIp].push(now);
+
+                if (joinAttempts[clientIp].length > 5) { // More than 5 joins in 10 seconds
+                    console.error(`[BEHAVIORAL FIREWALL] 🛑 Brute-force attack detected from ${clientIp}. Blacklisting IP.`);
+                    ipBlacklist.add(clientIp);
+                    socket.disconnect(true);
+                    return;
+                }
+            }
+
+            // Cancel any pending transient disconnect confirmation for this participant
+            clearPendingDisconnect(roomId, userId);
+            hasExplicitlyLeft = false;
+
+            if (currentRoom && currentRoom !== roomId) {
+                socket.leave(currentRoom);
             }
 
             socket.join(roomId);
@@ -236,21 +323,23 @@ app.prepare().then(() => {
             // Behavioral tracking
             if (!joinTimestamps[roomId]) joinTimestamps[roomId] = {};
             if (!joinTimestamps[roomId][userId]) joinTimestamps[roomId][userId] = [];
-            joinTimestamps[roomId][userId].push(Date.now());
+            if (!isSameSocketDuplicate) {
+                joinTimestamps[roomId][userId].push(Date.now());
+            }
 
             // Participants map
             if (!roomParticipants[roomId]) roomParticipants[roomId] = new Map();
             const isFirstUser = roomParticipants[roomId].size === 0;
-            // Server-authoritative host: first joiner in a room
-            if (isFirstUser) roomHosts[roomId] = userId;
+            // Server-authoritative host: first joiner in a room (or assign if room has no host)
+            if (isFirstUser || !roomHosts[roomId]) roomHosts[roomId] = userId;
             const isHost = roomHosts[roomId] === userId;
 
             roomParticipants[roomId].set(userId, {
                 socketId: socket.id,
-                displayName,
-                isMuted: false,
-                isVideoOff: false,
-                handRaised: false,
+                displayName: (displayName && displayName !== "Guest") ? displayName : (existingParticipant?.displayName || displayName || "Guest"),
+                isMuted: existingParticipant?.isMuted ?? false,
+                isVideoOff: existingParticipant?.isVideoOff ?? false,
+                handRaised: existingParticipant?.handRaised ?? false,
                 isHost,
             });
 
@@ -264,7 +353,13 @@ app.prepare().then(() => {
                 socket.emit("mode-select", 'office');
             }
 
-            socket.to(roomId).emit("user-connected", userId);
+            if (!isSameSocketDuplicate) {
+                if (isReconnecting) {
+                    socket.to(roomId).emit("peer-reconnected", userId);
+                } else {
+                    socket.to(roomId).emit("user-connected", userId);
+                }
+            }
 
             // Fraud graph edges
             const participants = [...roomParticipants[roomId].keys()];
@@ -274,47 +369,51 @@ app.prepare().then(() => {
             broadcastParticipants(io, roomId);
 
             // Init rate-limit bucket for this socket
-            rateLimits[socket.id] = {};
+            if (!rateLimits[socket.id]) rateLimits[socket.id] = {};
+        });
 
-            socket.on("disconnect", () => {
-                socket.to(roomId).emit("user-disconnected", userId);
+        // ── Explicit leave room ──────────────────────────────────────────────
+        socket.on("leave-room", (roomIdArg, userIdArg) => {
+            const targetRoom = roomIdArg || currentRoom;
+            const targetUser = userIdArg || currentUser;
+            if (!targetRoom || !targetUser) return;
+            hasExplicitlyLeft = true;
+            socket.leave(targetRoom);
+            removeParticipantFromRoom(io, targetRoom, targetUser, socket.id);
+        });
 
-                if (roomParticipants[roomId]) {
-                    roomParticipants[roomId].delete(userId);
-                    // If the host leaves, promote the next participant
-                    if (roomHosts[roomId] === userId) {
-                        const remaining = [...roomParticipants[roomId].entries()];
-                        if (remaining.length > 0) {
-                            const [newHostId, newHostInfo] = remaining[0];
-                            roomHosts[roomId] = newHostId;
-                            newHostInfo.isHost = true;
-                            roomParticipants[roomId].set(newHostId, newHostInfo);
-                            // Notify the new host
-                            io.to(newHostInfo.socketId).emit("host-confirmed", { isHost: true, hostUserId: newHostId });
-                            console.log(`[HOST TRANSFER] Room: ${roomId} → ${newHostId}`);
-                        } else {
-                            delete roomHosts[roomId];
-                        }
-                    }
-                    broadcastParticipants(io, roomId);
-                }
-                // Clean up rate limit state
-                delete rateLimits[socket.id];
+        // ── Confirmed disconnect with socket identity guard ──────────────────
+        socket.on("disconnect", (reason) => {
+            // Clean up rate limit state for this disconnected socket
+            delete rateLimits[socket.id];
 
-                ensureUser(disconnectCounts, roomId, userId);
-                disconnectCounts[roomId][userId]++;
+            if (!currentRoom || !currentUser || hasExplicitlyLeft) return;
 
-                const joins = joinTimestamps[roomId]?.[userId] || [];
-                const recentJoins = joins.filter(t => Date.now() - t < 5 * 60 * 1000);
-                const disconnects = disconnectCounts[roomId]?.[userId] || 0;
+            const roomId = currentRoom;
+            const userId = currentUser;
+            const participant = roomParticipants[roomId]?.get(userId);
 
-                if (recentJoins.length >= 2 || disconnects >= 3) {
-                    const behavioralScore = Math.min(100, (recentJoins.length * 20) + (disconnects * 15));
-                    socket.to(roomId).emit("behavioral-flag", {
-                        userId, disconnects, recentJoins: recentJoins.length, behavioralScore,
-                    });
-                }
-            });
+            // Ignore disconnects from an outdated socket.
+            if (!participant || participant.socketId !== socket.id) {
+                return;
+            }
+
+            const isConfirmedDisconnect =
+                reason === "client namespace disconnect" ||
+                reason === "server namespace disconnect";
+
+            if (isConfirmedDisconnect) {
+                removeParticipantFromRoom(io, roomId, userId, socket.id);
+                return;
+            }
+
+            // Transient disconnect (e.g. transport close / ping timeout):
+            // Wait briefly before confirming participant removal so quick Socket.IO reconnects stay intact.
+            clearPendingDisconnect(roomId, userId);
+            ensureRoom(pendingDisconnects, roomId);
+            pendingDisconnects[roomId][userId] = setTimeout(() => {
+                removeParticipantFromRoom(io, roomId, userId, socket.id);
+            }, DISCONNECT_GRACE_MS);
         });
 
         // ── WebRTC Signaling ─────────────────────────────────────────────────

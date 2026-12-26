@@ -31,6 +31,28 @@ const ICE_CONFIG: RTCConfiguration = {
     iceCandidatePoolSize: 10,
 }
 
+interface PeerMeta {
+    makingOffer: boolean
+    ignoreOffer: boolean
+    suppressNegotiation: boolean
+    iceRestartTimer: ReturnType<typeof setTimeout> | null
+    iceRestartAttempts: number
+}
+
+function createInitialPeerMeta(): PeerMeta {
+    return {
+        makingOffer: false,
+        ignoreOffer: false,
+        suppressNegotiation: false,
+        iceRestartTimer: null,
+        iceRestartAttempts: 0,
+    }
+}
+
+function isPeerClosed(pc: RTCPeerConnection): boolean {
+    return pc.connectionState === "closed" || pc.signalingState === "closed"
+}
+
 export const useWebRTC = (roomId: string, userId: string) => {
     const [localStream, setLocalStream] = useState<MediaStream | null>(null)
     const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({})
@@ -39,16 +61,60 @@ export const useWebRTC = (roomId: string, userId: string) => {
     const [socket, setSocket] = useState<Socket | null>(null)
     const socketRef = useRef<Socket | null>(null)
     const peersRef = useRef<Record<string, RTCPeerConnection>>({})
+    const peerMetaRef = useRef<Record<string, PeerMeta>>({})
     const localStreamRef = useRef<MediaStream | null>(null)
+    const sessionReadyRef = useRef(false)
+    const hasJoinedRoomRef = useRef(false)
     const pendingCandidates = useRef<Record<string, RTCIceCandidateInit[]>>({})
+
+    const getPeerMeta = useCallback((peerId: string): PeerMeta => {
+        if (!peerMetaRef.current[peerId]) {
+            peerMetaRef.current[peerId] = createInitialPeerMeta()
+        }
+        return peerMetaRef.current[peerId]
+    }, [])
+
+    const clearIceRestartTimer = useCallback((peerId: string) => {
+        const meta = peerMetaRef.current[peerId]
+        if (meta?.iceRestartTimer) {
+            clearTimeout(meta.iceRestartTimer)
+            meta.iceRestartTimer = null
+        }
+    }, [])
+
+    const attachLocalTracks = useCallback((pc: RTCPeerConnection) => {
+        const stream = localStreamRef.current
+        if (!stream) return
+        stream.getTracks().forEach(track => {
+            const alreadySending = pc.getSenders().some(s => s.track?.id === track.id)
+            if (alreadySending) return
+            const matchingTransceiver = pc.getTransceivers().find(
+                t => t.sender?.track?.kind === track.kind || t.receiver?.track?.kind === track.kind
+            )
+            if (matchingTransceiver?.sender) {
+                if (matchingTransceiver.direction === "recvonly" || matchingTransceiver.direction === "inactive") {
+                    matchingTransceiver.direction = "sendrecv"
+                }
+                matchingTransceiver.sender.replaceTrack(track).catch(() => {})
+            } else {
+                try {
+                    pc.addTrack(track, stream)
+                } catch (e) {
+                    console.warn("[WebRTC] Track already added to peer:", e)
+                }
+            }
+        })
+    }, [])
 
     // Helper to replace video track across all active WebRTC peers
     const replaceVideoTrackOnAllPeers = useCallback(async (track?: MediaStreamTrack) => {
         if (!track) return
         for (const [peerId, pc] of Object.entries(peersRef.current)) {
+            if (pc.connectionState === "closed" || pc.signalingState === "closed") continue
             try {
-                const senders = pc.getSenders()
-                const videoSender = senders.find(s => s.track && s.track.kind === "video")
+                const videoSender =
+                    pc.getSenders().find(s => s.track?.kind === "video") ||
+                    pc.getTransceivers().find(t => t.receiver?.track?.kind === "video")?.sender
                 if (videoSender) {
                     await videoSender.replaceTrack(track)
                 } else if (localStreamRef.current) {
@@ -64,9 +130,11 @@ export const useWebRTC = (roomId: string, userId: string) => {
     const replaceAudioTrackOnAllPeers = useCallback(async (track?: MediaStreamTrack) => {
         if (!track) return
         for (const [peerId, pc] of Object.entries(peersRef.current)) {
+            if (pc.connectionState === "closed" || pc.signalingState === "closed") continue
             try {
-                const senders = pc.getSenders()
-                const audioSender = senders.find(s => s.track && s.track.kind === "audio")
+                const audioSender =
+                    pc.getSenders().find(s => s.track?.kind === "audio") ||
+                    pc.getTransceivers().find(t => t.receiver?.track?.kind === "audio")?.sender
                 if (audioSender) {
                     await audioSender.replaceTrack(track)
                 } else if (localStreamRef.current) {
@@ -78,29 +146,117 @@ export const useWebRTC = (roomId: string, userId: string) => {
         }
     }, [])
 
-    const createPeerConnection = useCallback((targetUserId: string, socket: Socket): RTCPeerConnection => {
-        if (peersRef.current[targetUserId]) {
-            return peersRef.current[targetUserId]
+    const sendOffer = useCallback(async (
+        targetUserId: string,
+        pc: RTCPeerConnection,
+        sock: Socket,
+        options: { iceRestart?: boolean } = {}
+    ) => {
+        const meta = getPeerMeta(targetUserId)
+        if (!sock.connected || isPeerClosed(pc)) {
+            return
+        }
+        if (meta.makingOffer || pc.signalingState !== "stable") {
+            return
+        }
+
+        try {
+            meta.makingOffer = true
+            if (options.iceRestart) {
+                pc.restartIce?.()
+            }
+            const offer = await pc.createOffer({
+                iceRestart: Boolean(options.iceRestart),
+                offerToReceiveAudio: true,
+                offerToReceiveVideo: true,
+            })
+            if (pc.signalingState !== "stable" || isPeerClosed(pc)) {
+                return
+            }
+            await pc.setLocalDescription(offer)
+            if (sock.connected) {
+                sock.emit("offer", pc.localDescription ?? offer, roomId, targetUserId, userId)
+            }
+        } catch (err) {
+            console.error(`[WebRTC] Error sending offer to ${targetUserId}:`, err)
+        } finally {
+            meta.makingOffer = false
+        }
+    }, [getPeerMeta, roomId, userId])
+
+    const scheduleIceRestart = useCallback((
+        targetUserId: string,
+        pc: RTCPeerConnection,
+        sock: Socket,
+        immediate = false
+    ) => {
+        const meta = getPeerMeta(targetUserId)
+        if (meta.iceRestartTimer) {
+            clearTimeout(meta.iceRestartTimer)
+            meta.iceRestartTimer = null
+        }
+        if (pc.connectionState === "closed" || pc.signalingState === "closed" || !sock.connected) {
+            return
+        }
+        if (meta.iceRestartAttempts >= 5) {
+            console.warn(`[WebRTC] Max ICE restart attempts reached for ${targetUserId}`)
+            return
+        }
+
+        const delayMs = immediate
+            ? Math.min(meta.iceRestartAttempts * 1000, 4000)
+            : 2500
+
+        meta.iceRestartTimer = setTimeout(() => {
+            meta.iceRestartTimer = null
+            if (peersRef.current[targetUserId] !== pc) return
+            if (isPeerClosed(pc) || !sock.connected) return
+
+            const degraded =
+                pc.connectionState === "failed" ||
+                pc.connectionState === "disconnected" ||
+                pc.iceConnectionState === "failed" ||
+                pc.iceConnectionState === "disconnected"
+
+            if (!degraded) return
+
+            meta.iceRestartAttempts += 1
+            console.log(`[WebRTC] Attempting ICE restart (#${meta.iceRestartAttempts}) for ${targetUserId}`)
+            sendOffer(targetUserId, pc, sock, { iceRestart: true })
+        }, delayMs)
+    }, [getPeerMeta, sendOffer])
+
+    const createPeerConnection = useCallback((
+        targetUserId: string,
+        sock: Socket,
+        attachTracksImmediately = true
+    ): RTCPeerConnection => {
+        const existing = peersRef.current[targetUserId]
+        if (existing && existing.connectionState !== "closed" && existing.signalingState !== "closed") {
+            return existing
+        }
+
+        if (existing) {
+            clearIceRestartTimer(targetUserId)
+            delete peersRef.current[targetUserId]
         }
 
         const pc = new RTCPeerConnection(ICE_CONFIG)
         peersRef.current[targetUserId] = pc
+        const meta = getPeerMeta(targetUserId)
 
-        // Attach local tracks
-        if (localStreamRef.current) {
-            localStreamRef.current.getTracks().forEach(track => {
-                try {
-                    pc.addTrack(track, localStreamRef.current!)
-                } catch (e) {
-                    console.warn("[WebRTC] Track already added to peer:", e)
-                }
-            })
+        if (attachTracksImmediately) {
+            meta.suppressNegotiation = true
+            attachLocalTracks(pc)
+            setTimeout(() => {
+                meta.suppressNegotiation = false
+            }, 0)
         }
 
         // Send ICE candidate to remote peer via Socket.io
         pc.onicecandidate = (event) => {
-            if (event.candidate && socket.connected) {
-                socket.emit("ice-candidate", event.candidate, roomId, targetUserId, userId)
+            if (event.candidate && sock.connected) {
+                sock.emit("ice-candidate", event.candidate, roomId, targetUserId, userId)
             }
         }
 
@@ -108,35 +264,103 @@ export const useWebRTC = (roomId: string, userId: string) => {
         pc.ontrack = (event) => {
             console.log(`[WebRTC] Received ${event.track.kind} track from ${targetUserId}`)
             setRemoteStreams(prev => {
-                const existing = prev[targetUserId]
-                if (existing) {
-                    if (!existing.getTracks().some(t => t.id === event.track.id)) {
-                        existing.addTrack(event.track)
+                const existingStream = prev[targetUserId]
+                if (existingStream) {
+                    existingStream.getTracks()
+                        .filter(t => t.readyState === "ended")
+                        .forEach(t => existingStream.removeTrack(t))
+                    if (!existingStream.getTracks().some(t => t.id === event.track.id)) {
+                        existingStream.addTrack(event.track)
                     }
                     // Return a new MediaStream instance so React updates child component props and triggers video.srcObject
-                    return { ...prev, [targetUserId]: new MediaStream(existing.getTracks()) }
+                    return { ...prev, [targetUserId]: new MediaStream(existingStream.getTracks()) }
                 }
-                const newStream = event.streams[0] ? new MediaStream(event.streams[0].getTracks()) : new MediaStream([event.track])
+                const newStream = event.streams[0]
+                    ? new MediaStream(event.streams[0].getTracks())
+                    : new MediaStream([event.track])
                 return { ...prev, [targetUserId]: newStream }
             })
         }
 
-        pc.onconnectionstatechange = () => {
-            console.log(`[WebRTC] Peer ${targetUserId} state:`, pc.connectionState)
-            if (pc.connectionState === "failed") {
-                console.log(`[WebRTC] Attempting ICE restart for ${targetUserId}`)
-                pc.restartIce?.()
+        pc.onnegotiationneeded = () => {
+            if (meta.suppressNegotiation) return
+            sendOffer(targetUserId, pc, sock)
+        }
+
+        const handleStateEvaluation = () => {
+            console.log(
+                `[WebRTC] Peer ${targetUserId} state: conn=${pc.connectionState}, ice=${pc.iceConnectionState}`
+            )
+            if (
+                pc.connectionState === "connected" ||
+                pc.iceConnectionState === "connected" ||
+                pc.iceConnectionState === "completed"
+            ) {
+                clearIceRestartTimer(targetUserId)
+                meta.iceRestartAttempts = 0
+                return
+            }
+
+            if (pc.connectionState === "closed") {
+                clearIceRestartTimer(targetUserId)
+                return
+            }
+
+            if (pc.connectionState === "failed" || pc.iceConnectionState === "failed") {
+                scheduleIceRestart(targetUserId, pc, sock, true)
+                return
+            }
+
+            if (pc.connectionState === "disconnected" || pc.iceConnectionState === "disconnected") {
+                scheduleIceRestart(targetUserId, pc, sock, false)
             }
         }
 
+        pc.onconnectionstatechange = handleStateEvaluation
+        pc.oniceconnectionstatechange = handleStateEvaluation
+
         return pc
-    }, [roomId, userId])
+    }, [attachLocalTracks, clearIceRestartTimer, getPeerMeta, roomId, scheduleIceRestart, sendOffer, userId])
 
     useEffect(() => {
         let isMounted = true
-        const socket = io()
+        sessionReadyRef.current = false
+        hasJoinedRoomRef.current = false
+
+        const socket = io({
+            reconnection: true,
+            reconnectionAttempts: Infinity,
+            reconnectionDelay: 1000,
+            reconnectionDelayMax: 5000,
+        })
         socketRef.current = socket
         setSocket(socket)
+
+        const emitJoinRoom = () => {
+            if (!isMounted || !sessionReadyRef.current || !socket.connected) return
+            const displayName = (typeof window !== "undefined" ? sessionStorage.getItem("meet-display-name") : null) || "Guest"
+            const isReconnect = hasJoinedRoomRef.current
+            hasJoinedRoomRef.current = true
+            socket.emit("join-room", roomId, userId, displayName)
+
+            if (isReconnect) {
+                // Verify all peer connections after Socket.IO reconnects; recover any stalled ICE links
+                for (const [peerId, pc] of Object.entries(peersRef.current)) {
+                    if (
+                        pc.connectionState === "disconnected" ||
+                        pc.connectionState === "failed" ||
+                        pc.iceConnectionState === "disconnected" ||
+                        pc.iceConnectionState === "failed"
+                    ) {
+                        const meta = getPeerMeta(peerId)
+                        meta.iceRestartAttempts = 0
+                        scheduleIceRestart(peerId, pc, socket, true)
+                    }
+                }
+            }
+        }
+
+        socket.on("connect", emitJoinRoom)
 
         // Ensure camera & microphone are active BEFORE joining room so tracks are attached to the initial offer/answer
         const startSession = async () => {
@@ -157,10 +381,10 @@ export const useWebRTC = (roomId: string, userId: string) => {
             if (!isMounted) return
             localStreamRef.current = stream
             setLocalStream(stream)
+            sessionReadyRef.current = true
 
-            // Emit join-room ONLY AFTER local camera & mic stream is acquired
-            const displayName = (typeof window !== "undefined" ? sessionStorage.getItem("meet-display-name") : null) || "Guest"
-            socket.emit("join-room", roomId, userId, displayName)
+            // Emit join-room once local stream & socket are both ready
+            emitJoinRoom()
         }
 
         startSession()
@@ -168,48 +392,63 @@ export const useWebRTC = (roomId: string, userId: string) => {
         // When a new remote user connects: We are the caller, initiate Offer
         socket.on("user-connected", async (newUserId: string) => {
             if (newUserId === userId) return
-            console.log(`[WebRTC] User connected: ${newUserId}, creating offer...`)
+            const existing = peersRef.current[newUserId]
+            const alreadyActive = existing && existing.connectionState !== "closed" && existing.signalingState !== "closed"
+            console.log(`[WebRTC] User connected: ${newUserId}, creating offer (iceRestart=${Boolean(alreadyActive)})...`)
 
-            try {
-                const pc = createPeerConnection(newUserId, socket)
+            const pc = createPeerConnection(newUserId, socket)
+            attachLocalTracks(pc)
+            const meta = getPeerMeta(newUserId)
+            meta.iceRestartAttempts = 0
+            await sendOffer(newUserId, pc, socket, { iceRestart: Boolean(alreadyActive) })
+        })
 
-                // Ensure all local tracks are attached before creating offer
-                if (localStreamRef.current) {
-                    localStreamRef.current.getTracks().forEach(track => {
-                        if (!pc.getSenders().some(s => s.track?.id === track.id)) {
-                            try { pc.addTrack(track, localStreamRef.current!) } catch (e) {}
-                        }
-                    })
-                }
+        // When an existing participant reconnects over a new Socket.IO connection
+        socket.on("peer-reconnected", async (reconnectedUserId: string) => {
+            if (reconnectedUserId === userId) return
+            const existing = peersRef.current[reconnectedUserId]
+            const isHealthy =
+                existing &&
+                existing.connectionState === "connected" &&
+                (existing.iceConnectionState === "connected" || existing.iceConnectionState === "completed")
 
-                const offer = await pc.createOffer({
-                    offerToReceiveAudio: true,
-                    offerToReceiveVideo: true
-                })
-                await pc.setLocalDescription(offer)
-                socket.emit("offer", offer, roomId, newUserId, userId)
-            } catch (err) {
-                console.error("[WebRTC] Error creating offer:", err)
+            console.log(`[WebRTC] Peer reconnected: ${reconnectedUserId} (healthy=${Boolean(isHealthy)})`)
+            if (!existing || existing.connectionState === "closed" || existing.signalingState === "closed") {
+                const pc = createPeerConnection(reconnectedUserId, socket)
+                attachLocalTracks(pc)
+                await sendOffer(reconnectedUserId, pc, socket)
+                return
+            }
+
+            if (!isHealthy) {
+                const meta = getPeerMeta(reconnectedUserId)
+                meta.iceRestartAttempts = 0
+                await sendOffer(reconnectedUserId, existing, socket, { iceRestart: true })
             }
         })
 
-        // When receiving an offer: We are the callee, create Answer
-        socket.on("offer", async (offer: any, targetId: string, senderId: string) => {
+        // When receiving an offer: We are the callee, create Answer (with Perfect Negotiation glare guard)
+        socket.on("offer", async (offer: RTCSessionDescriptionInit, targetId: string, senderId: string) => {
             if (targetId !== userId) return
             console.log(`[WebRTC] Received offer from ${senderId}`)
 
             try {
-                const pc = createPeerConnection(senderId, socket)
+                const pc = createPeerConnection(senderId, socket, false)
+                const meta = getPeerMeta(senderId)
+                const polite = userId < senderId
 
-                // Ensure all local tracks are attached before creating answer
-                if (localStreamRef.current) {
-                    localStreamRef.current.getTracks().forEach(track => {
-                        if (!pc.getSenders().some(s => s.track?.id === track.id)) {
-                            try { pc.addTrack(track, localStreamRef.current!) } catch (e) {}
-                        }
-                    })
+                const offerCollision =
+                    offer.type === "offer" &&
+                    (meta.makingOffer || pc.signalingState !== "stable")
+
+                meta.ignoreOffer = !polite && offerCollision
+                if (meta.ignoreOffer) {
+                    console.warn(`[WebRTC] Impolite peer ignoring colliding offer from ${senderId}`)
+                    return
                 }
 
+                meta.suppressNegotiation = true
+                attachLocalTracks(pc)
                 await pc.setRemoteDescription(new RTCSessionDescription(offer))
 
                 // Apply any queued candidates
@@ -222,20 +461,25 @@ export const useWebRTC = (roomId: string, userId: string) => {
 
                 const answer = await pc.createAnswer()
                 await pc.setLocalDescription(answer)
-                socket.emit("answer", answer, roomId, senderId, userId)
+                setTimeout(() => {
+                    meta.suppressNegotiation = false
+                }, 0)
+                socket.emit("answer", pc.localDescription ?? answer, roomId, senderId, userId)
             } catch (err) {
+                const meta = getPeerMeta(senderId)
+                meta.suppressNegotiation = false
                 console.error("[WebRTC] Error answering offer:", err)
             }
         })
 
         // When receiving an answer
-        socket.on("answer", async (answer: any, targetId: string, senderId: string) => {
+        socket.on("answer", async (answer: RTCSessionDescriptionInit, targetId: string, senderId: string) => {
             if (targetId !== userId) return
             console.log(`[WebRTC] Received answer from ${senderId}`)
 
             try {
                 const pc = peersRef.current[senderId]
-                if (pc) {
+                if (pc && pc.signalingState === "have-local-offer") {
                     await pc.setRemoteDescription(new RTCSessionDescription(answer))
 
                     // Apply any queued candidates
@@ -252,7 +496,7 @@ export const useWebRTC = (roomId: string, userId: string) => {
         })
 
         // When receiving ICE candidate
-        socket.on("ice-candidate", async (candidate: any, targetId: string, senderId: string) => {
+        socket.on("ice-candidate", async (candidate: RTCIceCandidateInit, targetId: string, senderId: string) => {
             if (targetId !== userId) return
 
             try {
@@ -267,13 +511,18 @@ export const useWebRTC = (roomId: string, userId: string) => {
                     pendingCandidates.current[senderId].push(candidate)
                 }
             } catch (err) {
-                console.warn("[WebRTC] Error adding ICE candidate:", err)
+                const meta = peerMetaRef.current[senderId]
+                if (!meta?.ignoreOffer) {
+                    console.warn("[WebRTC] Error adding ICE candidate:", err)
+                }
             }
         })
 
-        // User disconnected
+        // User disconnected (only emitted by server after confirmed disconnection)
         socket.on("user-disconnected", (leftUserId: string) => {
             console.log(`[WebRTC] User disconnected: ${leftUserId}`)
+            clearIceRestartTimer(leftUserId)
+            delete peerMetaRef.current[leftUserId]
             if (peersRef.current[leftUserId]) {
                 peersRef.current[leftUserId].close()
                 delete peersRef.current[leftUserId]
@@ -296,13 +545,21 @@ export const useWebRTC = (roomId: string, userId: string) => {
 
         return () => {
             isMounted = false
+            sessionReadyRef.current = false
+            if (socket.connected) {
+                socket.emit("leave-room", roomId, userId)
+            }
+            socket.off("connect", emitJoinRoom)
             socket.disconnect()
-            for (const pc of Object.values(peersRef.current)) {
+            for (const [peerId, pc] of Object.entries(peersRef.current)) {
+                clearIceRestartTimer(peerId)
                 pc.close()
             }
             peersRef.current = {}
+            peerMetaRef.current = {}
+            pendingCandidates.current = {}
         }
-    }, [roomId, userId, createPeerConnection])
+    }, [attachLocalTracks, clearIceRestartTimer, createPeerConnection, getPeerMeta, roomId, scheduleIceRestart, sendOffer, userId])
 
     const startScreenShare = useCallback(async () => {
         try {

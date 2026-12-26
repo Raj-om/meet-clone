@@ -2,10 +2,8 @@
 
 import { signIn } from "@/auth"
 import { AuthError } from "next-auth"
-import { PrismaClient } from "@prisma/client"
 import bcrypt from "bcryptjs"
-
-const prisma = new PrismaClient()
+import { prisma } from "@/lib/prisma"
 
 export async function loginAction(prevState: any, formData: FormData) {
     const email = formData.get("email") as string
@@ -13,6 +11,10 @@ export async function loginAction(prevState: any, formData: FormData) {
 
     if (!email || !password) {
         return { error: "Missing fields" }
+    }
+
+    if (!process.env.DATABASE_URL) {
+        return { error: "Database is not configured on this server. Set DATABASE_URL in Render Environment Variables." }
     }
 
     try {
@@ -45,6 +47,10 @@ export async function registerAction(prevState: any, formData: FormData) {
 
     if (!email || !password || !name) {
         return { error: "Missing required fields" }
+    }
+
+    if (!process.env.DATABASE_URL) {
+        return { error: "Database is not configured on this server. Set DATABASE_URL in Render Environment Variables." }
     }
 
     try {

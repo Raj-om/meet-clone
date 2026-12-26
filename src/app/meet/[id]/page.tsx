@@ -82,7 +82,7 @@ export default function MeetingPage({ params }: { params: Promise<{ id: string }
     const unwrappedParams = use(params)
     const meetingId = unwrappedParams.id
 
-    const [userId] = useState(() => Math.random().toString(36).substring(7))
+    const [userId] = useState(() => Math.random().toString(36).substring(2, 11).padEnd(9, "0"))
     const [displayName] = useState(() =>
         (typeof window !== "undefined" ? sessionStorage.getItem("meet-display-name") : null) || "Guest"
     )
@@ -143,13 +143,25 @@ export default function MeetingPage({ params }: { params: Promise<{ id: string }
     const networkQualities = useNetworkQuality(peersRef)
     const activeSpeakerId = useActiveSpeaker(peersRef, finalLocalStream, userId)
     // ── Host Detection (Server-Authoritative) ─────────────────────────────────
-    // isHost is now confirmed by the SERVER via the "host-confirmed" socket event.
-    // Clients can NOT fake host status by editing sessionStorage or DevTools.
+    // isHost is confirmed by the SERVER via the "host-confirmed" socket event.
     // We seed from sessionStorage only as a UX hint before the socket confirms.
     const [isHost, setIsHost] = useState<boolean>(() => {
         if (typeof window === 'undefined') return false
         return sessionStorage.getItem(`meet-host-${meetingId}`) === 'true'
     })
+
+    useEffect(() => {
+        if (!socket) return
+        const onHostConfirmed = ({ isHost: confirmedHost }: { isHost: boolean }) => {
+            setIsHost(Boolean(confirmedHost))
+            try {
+                if (confirmedHost) sessionStorage.setItem(`meet-host-${meetingId}`, "true")
+                else sessionStorage.removeItem(`meet-host-${meetingId}`)
+            } catch {}
+        }
+        socket.on("host-confirmed", onHostConfirmed)
+        return () => { socket.off("host-confirmed", onHostConfirmed) }
+    }, [socket, meetingId])
 
     // ── ARENA: AI-Powered Adaptive Real-time Ensemble Network Architecture ─────
     const { arenaState, congestionProb, isArenaActive } = useArenaNetwork({
@@ -644,7 +656,8 @@ export default function MeetingPage({ params }: { params: Promise<{ id: string }
             }
         };
         
-        socket.on("mode-select", (mode: any) => setRoomMode(mode))
+        const handleModeSelect = (mode: any) => setRoomMode(mode)
+        socket.on("mode-select", handleModeSelect)
         socket.on("caption", handleRemoteCaption)
 
         // When a new user connects, re-broadcast the active roomMode if we are host
@@ -661,7 +674,7 @@ export default function MeetingPage({ params }: { params: Promise<{ id: string }
         }
         
         return () => { 
-            socket.off("mode-select")
+            socket.off("mode-select", handleModeSelect)
             socket.off("caption", handleRemoteCaption)
             socket.off("user-connected", handleNewUser)
         }
